@@ -53,7 +53,7 @@ export function FindingReportExportButton({ findingId, contextTask }: { findingI
       onClick={() => void exportReport()}
       disabled={exporting}
       aria-busy={exporting}
-      title="导出链路图（Mermaid）、概览及详细报告为 Markdown"
+      title="导出概览、详细报告、流量证据及复测记录为 Markdown"
     >
       {exporting ? (
         <Loader2Icon data-icon="inline-start" className="animate-spin" />

@@ -1,26 +1,13 @@
-import { collapseDigestGraph, nodeSummary, relLabel, viewKind } from "./exploration-graph-data";
 import { statusMeta } from "./status";
 import type {
-  Edge,
   EvidenceBodyPreview,
   Finding,
   FindingRetest,
   FindingTraffic,
   FindingTrafficDetail,
-  TaskNode,
   TrafficEvidenceRole,
 } from "./types";
 
-const NODE_LABELS: Record<string, string> = {
-  task: "根任务",
-  begin: "起点",
-  goal: "目标",
-  hint: "提示",
-  intent: "意图",
-  fact: "事实",
-  finding: "漏洞",
-  digest: "压缩",
-};
 const TRAFFIC_ROLES: Record<TrafficEvidenceRole, string> = {
   baseline: "正常对照",
   proof: "漏洞证明",
@@ -31,12 +18,10 @@ const TRAFFIC_ROLES: Record<TrafficEvidenceRole, string> = {
 // explicit in the report; the archived original remains available on the page.
 const MAX_BODY_BYTES = 1024 * 1024;
 
-type Lineage = { nodes: TaskNode[] | null; edges: Edge[] | null };
 type Side = "request" | "response";
 
 export interface FindingReportSource {
   getFinding: (id: string, contextTask?: string) => Promise<Finding>;
-  findingLineage: (id: string) => Promise<Lineage>;
   findingTraffic: (id: string, contextTask?: string) => Promise<FindingTraffic>;
   findingTrafficDetail: (id: string, bindingId: string, contextTask?: string) => Promise<FindingTrafficDetail>;
   findingTrafficBody: (
@@ -51,7 +36,6 @@ export interface FindingReportSource {
 
 export interface FindingReportData {
   finding: Finding;
-  lineage: Lineage;
   traffic: FindingTraffic;
   packets: FindingTrafficDetail[];
   retests: FindingRetest[];
@@ -84,40 +68,6 @@ function destination(url: string) {
   return url.replace(/[<>\s]/g, (char) => encodeURIComponent(char));
 }
 
-function mermaidLabel(value: string) {
-  return oneLine(value).replace(/[&"<>#`\\]/g, (char) => `#${char.charCodeAt(0)};`);
-}
-
-export function findingLineageMarkdown(lineage: Lineage) {
-  const { viewNodes, viewEdges } = collapseDigestGraph(lineage.nodes ?? [], lineage.edges ?? []);
-  if (viewNodes.length === 0) return "无链路可展示（该漏洞未关联探索节点，或所属任务已删除）。";
-
-  // Never interpolate untrusted node IDs into Mermaid syntax.
-  const ids = new Map(viewNodes.map((node, index) => [node.id, `n${index}`]));
-  const lines = ["flowchart LR"];
-  for (const node of viewNodes) {
-    const kind = NODE_LABELS[viewKind(node)] ?? node.type;
-    const summary = oneLine(firstText(nodeSummary(node), kind));
-    const label = `${kind} · ${node.id} · ${summary.length > 160 ? `${summary.slice(0, 160)}…` : summary}`;
-    lines.push(`  ${ids.get(node.id)}["${mermaidLabel(label)}"]`);
-  }
-  for (const edge of viewEdges) {
-    const src = ids.get(edge.src);
-    const dst = ids.get(edge.dst);
-    if (src && dst) lines.push(`  ${src} -->|"${mermaidLabel(relLabel[edge.rel] ?? edge.rel)}"| ${dst}`);
-  }
-  const descriptions = viewNodes.map((node) => {
-    const kind = NODE_LABELS[viewKind(node)] ?? node.type;
-    return `- **${text(kind)} ${text(node.id)}**：${text(firstText(nodeSummary(node), "（无描述）")).replace(/\r?\n/g, "\n  ")}`;
-  });
-  return [
-    codeBlock(lines.join("\n"), "mermaid"),
-    "> 链路图需使用支持 Mermaid 的 Markdown 阅读器查看。以下节点说明保留完整文字。",
-    "### 链路节点说明",
-    descriptions.join("\n"),
-  ].join("\n\n");
-}
-
 async function completeBody(
   source: FindingReportSource,
   id: string,
@@ -141,16 +91,15 @@ async function completeBody(
   return { ...page, offset: 0, content: chunks.join("") };
 }
 
-// Fetch on demand, even if the user has never opened the lineage tab or a
-// packet dialog. Do not silently download a report after a required read fails.
+// Fetch evidence on demand, even if the user has never opened a packet dialog.
+// Do not silently download a report after a required read fails.
 export async function collectFindingReport(
   source: FindingReportSource,
   id: string,
   contextTask?: string,
 ): Promise<FindingReportData> {
-  const [finding, lineage, traffic, retests] = await Promise.all([
+  const [finding, traffic, retests] = await Promise.all([
     source.getFinding(id, contextTask),
-    source.findingLineage(id),
     source.findingTraffic(id, contextTask),
     source.findingRetests(id),
   ]);
@@ -168,7 +117,7 @@ export async function collectFindingReport(
     // snapshot returned by the detail endpoint, with the list order and notes.
     packets.push({ binding: { ...binding, snapshot: detail.binding.snapshot }, request, response });
   }
-  return { finding, lineage, traffic, packets, retests };
+  return { finding, traffic, packets, retests };
 }
 
 function packetMarkdown(packet: FindingTrafficDetail, side: Side) {
@@ -190,14 +139,12 @@ function packetMarkdown(packet: FindingTrafficDetail, side: Side) {
 }
 
 export function buildFindingReportMarkdown(data: FindingReportData, pageUrl: string, exportedAt = new Date()) {
-  const { finding, lineage, traffic, packets, retests } = data;
+  const { finding, traffic, packets, retests } = data;
   const title = oneLine(firstText(finding.name, finding.vulnclass, "未分类"));
   const parts = [
     `[查看在线报告](<${destination(pageUrl)}>)`,
     `# ${text(title)}`,
     `- 漏洞 ID：${text(finding.id)}\n- 导出时间：${text(exportedAt.toLocaleString("zh-CN"))}`,
-    "## 链路图",
-    findingLineageMarkdown(lineage),
     "## 概览",
     "### 摘要",
     text(firstText(finding.summary, "（无摘要）")),

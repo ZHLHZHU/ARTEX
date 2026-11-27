@@ -10,6 +10,11 @@ import (
 
 const findingIDGuidance = "\n\n**漏洞编号约定**：finding_id 是独立漏洞记录 ID；finding_node_id 是探索节点 ID。list_findings / list_task_findings / node_detail / get_task_node_detail 的 id 保留为探索节点 ID，应从同一返回的 finding_id 读取独立编号。get_finding_traffic / bind_finding_traffic 用独立 finding_id。旧 update_finding_report 的 finding_id 参数仍传 finding_node_id。不要把 report_finding 第一行的数字用于证据工具，也不要遇到编号错误后猜测其他数字。"
 
+const findingDiscoveryGuidance = `
+
+【发现过程】生成或更新单个漏洞的详细报告时，在“概述”之后保存一个有内容的“## 发现过程”章节。先从当前漏洞的探索节点、关联意图及执行记录追溯关键背景：入口从哪里得知，接口、参数、凭据或前置条件来自哪条已记录线索，这些线索如何引出验证，以及实际验证得到了什么结果。按需使用已绑定的 get_task_node_detail、get_task_graph、list_task_worker_traces、get_task_worker_trace 或 search_task_worker_traces；工具不可用或记录缺失时说明缺口，不猜测、不重新探测目标。
+把与当前漏洞直接相关的背景压缩成一段短文或 3—6 个简短步骤，按“入口 → 关键线索及来源 → 验证 → 已证实结果”的因果顺序叙述，并保留能回查的节点、执行记录或流量证据编号。若线索来自其他漏洞或来源任务，只保留实际用到的前置事实并注明来源。不要罗列所有节点、无关分支、重复尝试，不输出链路图或节点清单，也不要把时间相邻的动作编成因果关系。未验证的推测明确标注，未取得的权限不能写成已取得。发现过程说明“为什么走到这里”，具体请求、响应和操作仍放在复现步骤中。该章节与报告正文一起通过 update_finding_report 保存，供页面和导出共用。`
+
 // The server supplies the persisted setting. A missing setting/host is off.
 // Consulted at assembly and again on writes so an already-running session
 // cannot keep binding after the user switches the feature off.
@@ -23,6 +28,13 @@ func findingTrafficBindingEnabled() bool {
 // all actual reporters (including Planner and custom chat agents) see the same
 // API contract. Disabled/unbound tools are never reintroduced here.
 func findingWorkflowTools(agentKey string, tools []actool.CoreTool) ([]actool.CoreTool, string) {
+	reportGuidance := ""
+	for _, tool := range tools {
+		if tool.Name() == "update_finding_report" {
+			reportGuidance = findingDiscoveryGuidance
+			break
+		}
+	}
 	if !findingTrafficBindingEnabled() {
 		out := make([]actool.CoreTool, 0, len(tools))
 		for _, tool := range tools {
@@ -44,7 +56,7 @@ func findingWorkflowTools(agentKey string, tools []actool.CoreTool) ([]actool.Co
 			}
 			out = append(out, tool)
 		}
-		return out, ""
+		return out, reportGuidance
 	}
 	out := append([]actool.CoreTool(nil), tools...)
 	has := map[string]bool{}
@@ -63,9 +75,9 @@ func findingWorkflowTools(agentKey string, tools []actool.CoreTool) ([]actool.Co
 			out[i] = DecorateTool(tool, tool.Description()+note, tool.InputSchema())
 		}
 	}
-	guidance := ""
+	guidance := reportGuidance
 	if has["report_finding"] || has["add_task_hint"] || has["add_hint"] {
-		guidance = "\n\n**流量证据交接（可选）**：自动绑定默认由报告 Agent 在漏洞入库后、编写报告前完成。上报者应在 evidence 保留验证命令、关键输出、已有真实流量 ID 及其用途，任务中带 intent_id，便于报告 Agent 追溯；不必为了绑定额外查包。Auto / Planner 代为上报时不要丢弃执行者已有的引用。add_hint / add_task_hint 可用 traffic_refs 交接；显式即时绑定仍兼容 report_finding 的 traffic_refs / evidence_hint_id。TCP 或无包时正常登记，不能猜测 ID，也不能仅为补包重复探测。"
+		guidance += "\n\n**流量证据交接（可选）**：自动绑定默认由报告 Agent 在漏洞入库后、编写报告前完成。上报者应在 evidence 保留验证命令、关键输出、已有真实流量 ID 及其用途，任务中带 intent_id，便于报告 Agent 追溯；不必为了绑定额外查包。Auto / Planner 代为上报时不要丢弃执行者已有的引用。add_hint / add_task_hint 可用 traffic_refs 交接；显式即时绑定仍兼容 report_finding 的 traffic_refs / evidence_hint_id。TCP 或无包时正常登记，不能猜测 ID，也不能仅为补包重复探测。"
 		if has["add_task_hint"] && !has["add_hint"] {
 			guidance += "\n平台对话没有任务上下文时，不直接调用 report_finding；通过 add_task_hint 向已有对应任务交接，由任务 Agent 登记，并用 list_task_findings 核对结果。"
 		}

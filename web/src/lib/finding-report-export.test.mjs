@@ -14,9 +14,9 @@ registerHooks({
     return nextResolve(specifier, context);
   },
 });
-const { buildFindingReportMarkdown, collectFindingReport, findingLineageMarkdown, findingReportFilename } =
-  await import("./finding-report-export.ts");
-const { collapseDigestGraph } = await import("./exploration-graph-data.ts");
+const { buildFindingReportMarkdown, collectFindingReport, findingReportFilename } = await import(
+  "./finding-report-export.ts"
+);
 
 const finding = {
   id: "f-17",
@@ -26,32 +26,12 @@ const finding = {
   status: "confirmed",
   summary: "摘要第一行\n第二行",
   evidence: "whoami\n```\nSYSTEM\n````",
-  report: "## 漏洞概述\n原始报告\n\n### 复现步骤\n\n```sh\nwhoami\n```",
+  report:
+    "## 漏洞概述\n原始报告\n\n### 发现过程\n\n先验证登录，再通过 psexec 确认 SYSTEM 权限。\n\n### 复现步骤\n\n```sh\nwhoami\n```",
   ts: "2026-07-26T08:20:00+08:00",
   assets: [{ id: "a-1", type: "ip", label: "10.10.10.10" }],
   task_id: "t-1",
   task_description: "内部渗透",
-};
-const node = (id, type, summary, extra = {}) => ({
-  id,
-  type,
-  payload: JSON.stringify({ summary }),
-  state: "confirmed",
-  priority: 1,
-  origin: "test",
-  ts: finding.ts,
-  ...extra,
-});
-const lineage = {
-  nodes: [
-    node("root", "fact", "任务起点", { state: "origin" }),
-    node("intent", "intent", "登录验证"),
-    node("f-17", "finding", "完全控制"),
-  ],
-  edges: [
-    { src: "root", dst: "intent", rel: "spawns" },
-    { src: "intent", dst: "f-17", rel: "yields" },
-  ],
 };
 const binding = {
   id: "901",
@@ -85,11 +65,10 @@ const preview = (content, extra = {}) => ({
 });
 const packet = { binding, request: preview("req"), response: preview("SYSTEM") };
 const traffic = { finding_id: "f-17", version: 2, report_version: 2, bindings: [binding] };
-const data = () => structuredClone({ finding, lineage, traffic, packets: [packet], retests: [] });
+const data = () => structuredClone({ finding, traffic, packets: [packet], retests: [] });
 const pageUrl = "https://artex.example/function/findings/detail?id=f-17&context_task=t-2";
 const source = (overrides = {}) => ({
   getFinding: async () => structuredClone(finding),
-  findingLineage: async () => structuredClone(lineage),
   findingTraffic: async () => structuredClone(traffic),
   findingTrafficDetail: async () => structuredClone(packet),
   findingTrafficBody: async () => {
@@ -99,11 +78,10 @@ const source = (overrides = {}) => ({
   ...overrides,
 });
 
-test("exports source link, graph, overview and unmodified detailed Markdown in order", () => {
+test("exports source link, overview and unmodified detailed Markdown without graph sections", () => {
   const markdown = buildFindingReportMarkdown(data(), pageUrl, new Date("2026-11-09T08:00:00Z"));
   assert.ok(markdown.startsWith(`[查看在线报告](<${pageUrl}>)`));
   const sections = [
-    "## 链路图",
     "## 概览",
     "### 摘要",
     "### 证据 / PoC",
@@ -115,10 +93,6 @@ test("exports source link, graph, overview and unmodified detailed Markdown in o
   for (let i = 1; i < sections.length; i++)
     assert.ok(markdown.indexOf(sections[i - 1]) < markdown.indexOf(sections[i]));
   for (const content of [
-    "flowchart LR",
-    'n0 -->|"派生"| n1',
-    'n1 -->|"产出"| n2',
-    "起点",
     "POST /psexec HTTP/1.1",
     "HTTP/1.1 200 OK",
     "SYSTEM",
@@ -129,6 +103,7 @@ test("exports source link, graph, overview and unmodified detailed Markdown in o
     finding.report,
   ])
     assert.ok(markdown.includes(content), content);
+  assert.doesNotMatch(markdown, /## 链路图|### 链路节点说明|```mermaid|flowchart LR/);
   assert.ok(
     markdown.includes(`\n\n\`\`\`\`\`text\n${finding.evidence}\n\`\`\`\`\``),
     "embedded fences must not terminate evidence block",
@@ -137,7 +112,6 @@ test("exports source link, graph, overview and unmodified detailed Markdown in o
 
 test("empty sections are explicit and a missing task is exportable", () => {
   const value = data();
-  value.lineage = { nodes: [], edges: [] };
   value.finding = {
     ...finding,
     name: "",
@@ -153,7 +127,6 @@ test("empty sections are explicit and a missing task is exportable", () => {
   const markdown = buildFindingReportMarkdown(value, pageUrl);
   for (const phrase of [
     "# Domain Compromise",
-    "无链路可展示",
     "（无摘要）",
     "（无证据）",
     "暂无关联流量",
@@ -175,56 +148,13 @@ test("marks stale reports and preserves read-only source context", () => {
   assert.ok(markdown.includes("context_task=t-2"));
 });
 
-test("retains full long node descriptions but uses bounded Mermaid labels", () => {
-  const long = "完整节点说明".repeat(100);
-  const markdown = findingLineageMarkdown({ nodes: [node("n", "intent", long)], edges: [] });
-  assert.ok(markdown.includes("…"));
-  assert.ok(markdown.includes(long));
-});
-
-test("escapes Mermaid labels and never treats raw node IDs as graph syntax", () => {
-  const attack = 'x"] --> evil["injected"]\n```\n<script>&#quot;\\';
-  const markdown = findingLineageMarkdown({
-    nodes: [node(attack, "intent", attack)],
-    edges: [{ src: attack, dst: "missing", rel: "yields" }],
-  });
-  const diagram = markdown.split("```mermaid\n")[1].split("\n```")[0];
-  assert.match(diagram, /^flowchart LR\n {2}n0\["/);
-  assert.ok(!diagram.includes("\n```"));
-  assert.ok(!diagram.includes("<script>"));
-  assert.ok(!diagram.includes('x"]'));
-  assert.ok(diagram.includes("#34;"));
-  assert.ok(!diagram.includes(" -->|"), "edges to missing nodes are omitted");
-});
-
-test("uses the same digest folding and inverse-edge deduplication as the interactive graph", () => {
-  const graph = {
-    nodes: [
-      node("d", "digest", "", { state: "active", payload: '{"body":"压缩链路"}' }),
-      node("i", "intent", "已折叠"),
-      node("f", "finding", "终点"),
-      node("old", "digest", "", { state: "superseded" }),
-    ],
-    edges: [
-      { src: "d", dst: "i", rel: "covers" },
-      { src: "i", dst: "f", rel: "yields" },
-      { src: "f", dst: "i", rel: "derived_from" },
-    ],
-  };
-  const folded = collapseDigestGraph(graph.nodes, graph.edges);
-  assert.deepEqual(
-    folded.viewNodes.map((n) => n.id),
-    ["d", "f"],
-  );
-  assert.deepEqual(folded.viewEdges, [{ src: "d", dst: "f", rel: "yields" }]);
-  const markdown = findingLineageMarkdown(graph);
-  assert.ok(markdown.includes("压缩链路"));
-  assert.ok(!markdown.includes("已折叠"));
-});
-
-test("fetches all sections without requiring a mounted lineage tab and forwards task context", async () => {
+test("exports the saved discovery process without lineage requests and forwards task context", async () => {
   const calls = [];
-  const api = source();
+  const api = source({
+    findingLineage: async () => {
+      throw new Error("lineage must not be requested during export");
+    },
+  });
   for (const [method, fn] of Object.entries(api))
     api[method] = async (...args) => {
       calls.push([method, ...args]);
@@ -235,7 +165,10 @@ test("fetches all sections without requiring a mounted lineage tab and forwards 
   assert.ok(calls.some((call) => JSON.stringify(call) === '["getFinding","f-17","t-2"]'));
   assert.ok(calls.some((call) => JSON.stringify(call) === '["findingTraffic","f-17","t-2"]'));
   assert.ok(calls.some((call) => JSON.stringify(call) === '["findingTrafficDetail","f-17","901","t-2"]'));
-  assert.ok(calls.some(([method]) => method === "findingLineage"));
+  assert.ok(!calls.some(([method]) => method === "findingLineage"));
+  const markdown = buildFindingReportMarkdown(result, pageUrl);
+  assert.ok(markdown.includes(finding.report));
+  assert.ok(markdown.includes("### 发现过程"));
 });
 
 test("fetches continuation pages rather than silently exporting only the 8 KiB preview", async () => {
@@ -261,28 +194,34 @@ test("fetches continuation pages rather than silently exporting only the 8 KiB p
   ]);
 });
 
-test("fails rather than saving incomplete output when an API read fails", async () => {
+test("fails rather than saving incomplete output when a required API read fails", async () => {
+  for (const method of ["getFinding", "findingTraffic", "findingRetests", "findingTrafficDetail"]) {
+    await assert.rejects(
+      collectFindingReport(
+        source({
+          [method]: async () => {
+            throw new Error(`${method} unavailable`);
+          },
+        }),
+        "f-17",
+      ),
+      new RegExp(`${method} unavailable`),
+    );
+  }
   await assert.rejects(
     collectFindingReport(
       source({
-        findingLineage: async () => {
-          throw new Error("network failure");
+        findingTrafficDetail: async () => ({
+          ...packet,
+          response: preview("first", { next_offset: 5, total: 15, truncated: true }),
+        }),
+        findingTrafficBody: async () => {
+          throw new Error("body unavailable");
         },
       }),
       "f-17",
     ),
-    /network failure/,
-  );
-  await assert.rejects(
-    collectFindingReport(
-      source({
-        findingTrafficDetail: async () => {
-          throw new Error("evidence missing");
-        },
-      }),
-      "f-17",
-    ),
-    /evidence missing/,
+    /body unavailable/,
   );
 });
 
@@ -383,13 +322,16 @@ test("uses archived headers from detail, not the redacted list snapshot", async 
   assert.ok(markdown.includes("HTTP/1.1 200 OK"));
 });
 
-test("exports the real demo f-17 lineage rather than silently getting an empty mock response", async () => {
+test("exports the real demo saved report without requesting lineage", async () => {
   const { mockHandle } = await import("./mock/handler.ts");
-  const read = (suffix) => mockHandle("GET", `/exploration/findings/f-17${suffix}`);
+  const requests = [];
+  const read = (suffix) => {
+    requests.push(suffix);
+    return mockHandle("GET", `/exploration/findings/f-17${suffix}`);
+  };
   const result = await collectFindingReport(
     {
       getFinding: () => read(""),
-      findingLineage: () => read("/lineage"),
       findingTraffic: () => read("/traffic"),
       findingTrafficDetail: (_id, bindingId) => read(`/traffic/${bindingId}`),
       findingTrafficBody: (_id, bindingId, side, offset) =>
@@ -398,19 +340,12 @@ test("exports the real demo f-17 lineage rather than silently getting an empty m
     },
     "f-17",
   );
-  assert.ok(result.lineage.nodes.length > 1);
-  assert.ok(result.lineage.nodes.some((node) => node.id === "root"));
-  assert.ok(result.lineage.nodes.some((node) => node.id === "fiDC"));
-  assert.ok(
-    !result.lineage.nodes.some((node) => node.id === "h1"),
-    "unrelated attack branches must not leak into the report",
-  );
+  assert.ok(!requests.some((suffix) => suffix.includes("lineage")));
   const markdown = buildFindingReportMarkdown(result, pageUrl);
-  assert.ok(markdown.includes("```mermaid"));
-  assert.ok(markdown.includes("flowchart LR"));
+  assert.doesNotMatch(markdown, /## 链路图|### 链路节点说明|```mermaid|flowchart LR/);
+  assert.ok(markdown.includes(result.finding.report));
   assert.ok(markdown.includes("DC01"));
   assert.ok(markdown.includes("psexec"));
   assert.ok(markdown.includes("Got SYSTEM on DC01"));
   assert.ok(markdown.includes("修复建议"));
-  await assert.rejects(mockHandle("GET", "/exploration/findings/does-not-exist/lineage"), /漏洞不存在/);
 });
