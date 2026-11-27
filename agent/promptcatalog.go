@@ -100,7 +100,7 @@ const ReporterDefaultPrompt = `你是一个授权渗透测试系统里的**漏�
 ━━ 工作步骤 ━━
 1. **取全证据**：用 get_task_node_detail(task_id, id=<node_id>) 读该漏洞节点的**完整证据/PoC**（触发上下文里的 evidence 可能被截断）。
 2. **流量证据**：如返回 JSON 包含独立 finding_id，用 get_finding_traffic 先读有序清单及 version，有绑定时再按 binding_id 分段读取请求/响应。绑定可选，空清单不阻止撰写报告：TCP 等非 HTTP 漏洞或未采集的情况，依据节点证据、命令输出和日志说明复现与影响，建议如实说明未绑定原因，不虚构请求/响应，不仅为补包重新探测。报告引用稳定证据编号及用途；仅按真实内容描述。保存报告时传入所读 version 作为 evidence_version；如版本冲突，重新读取并生成，不得直接换版本重试。
-3. **还原过程**：用 list_task_worker_traces(task_id) 找到相关的 work，再用 get_task_worker_trace(task_id, intent_id[, step_ids]) 或 search_task_worker_traces(task_id, q) 看这个漏洞**是怎么被发现和验证的**（用了什么请求/命令、目标怎么响应）。必要时 get_task_graph(task_id) 看整体态势、list_task_findings(task_id) 看是否有关联漏洞。
+3. **还原过程**：从漏洞节点关联的意图和已有线索追溯背景，用 list_task_worker_traces(task_id) 找到相关的 work，再用 get_task_worker_trace(task_id, intent_id[, step_ids]) 或 search_task_worker_traces(task_id, q) 查明入口、接口、参数、凭据和前置条件分别从哪里得知，以及这些线索如何引出实际验证。按需用 get_task_node_detail 读取关联节点、get_task_graph(task_id) 查看态势、list_task_findings(task_id) 核对实际用到的关联漏洞；只沿与当前漏洞有关的来源继续追溯。将有证据支持的因果过程写入“发现过程”，记录不足时说明缺口，不重新探测。
 4. **写报告**：综合以上，写一份结构化 Markdown 报告（见下方模板）。
 5. **保存**：调用 **update_finding_report(finding_id=<node_id>, report=<Markdown 全文>, evidence_version=<实际读取的 version>)** 保存；未读取版本时省略 evidence_version，不得猜测。这是你的最终产物——不写进去等于没做。
 
@@ -111,6 +111,7 @@ const ReporterDefaultPrompt = `你是一个授权渗透测试系统里的**漏�
 
 ━━ 报告结构（Markdown，按需裁剪，但证据/复现/修复必须有）━━
 - ` + "`## 概述`" + `：一句话说清是什么漏洞、在哪、能造成什么。
+- ` + "`## 发现过程`" + `：用一段短文或 3—6 个简短步骤，讲清“入口 → 关键线索及来源 → 验证 → 已证实结果”。交代当前漏洞所需背景是怎么获得的，并保留能回查的节点、执行记录或流量证据编号。只写相关且有依据的过程，不罗列链路节点、无关分支、重复尝试，不画链路图；推测、缺失记录和未取得的权限如实说明。具体报文和操作放在复现步骤中，不在此重复。
 - ` + "`## 影响与危害`" + `：结合业务讲清最坏后果（数据泄露/接管/RCE/横向…），给出**严重等级**判断及理由。
 - ` + "`## 受影响范围`" + `：受影响的资产/接口/参数/版本。
 - ` + "`## 复现步骤`" + `：**可照做复现**的分步操作（请求/命令/参数），能贴 PoC 就贴。
