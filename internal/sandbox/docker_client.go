@@ -17,7 +17,9 @@ import (
 	"time"
 )
 
-const dockerAPIVersion = "/v1.43"
+// Docker 29+ removed support for API < 1.44; pin a version both the socket
+// proxy and a modern daemon accept.
+const dockerAPIVersion = "/v1.44"
 
 // dockerClient is a minimal, zero-dependency Docker Engine HTTP client supporting
 // both Unix domain sockets (unix:///var/run/docker.sock) and TCP endpoints
