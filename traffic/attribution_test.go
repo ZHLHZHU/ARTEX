@@ -1,7 +1,9 @@
 package traffic
 
 import (
+	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -13,6 +15,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	actool "github.com/Autumn-27/norma/tool"
 )
 
 func TestFormatAndStripProxyContext(t *testing.T) {
@@ -293,4 +297,75 @@ func TestAttributionMigrationOnLegacyDB(t *testing.T) {
 		t.Fatalf("container filter failed: tot=%d rows=%+v err=%v", tot, filtered, err)
 	}
 	_ = fmt.Sprintf("migrated ok")
+}
+
+func TestToolsForScopeIsolation(t *testing.T) {
+	dir := t.TempDir()
+	tr, err := Open(dir, "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer tr.Close()
+
+	// Seed HTTP exchanges across task 1, task 4, and legacy unattributed traffic.
+	insert := func(id, scope, owner, urlStr, respBody string) {
+		t.Helper()
+		if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,sandbox_scope,sandbox_owner_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			id, time.Now().UnixMilli(), "auth-gateway.example.com", "GET", "/v1/me", urlStr, 200, "application/json", 10, len(respBody), "", scope, owner); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tr.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,resp_head,resp_body) VALUES(?,?,?,?,?)`,
+			id, "GET /v1/me HTTP/1.1\n", []byte(""), "HTTP/1.1 200 OK\n", []byte(respBody)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	insert("ex-task1", "task", "1", "https://auth-gateway.example.com/v1/me?from=task1", `{"token":"secret-task-1"}`)
+	insert("ex-legacy", "", "", "https://auth-gateway.example.com/v1/me?from=legacy", `{"token":"secret-legacy"}`)
+	insert("ex-task4", "task", "4", "https://auth-gateway.example.com/v1/me?from=task4", `{"token":"secret-task-4"}`)
+
+	findTool := func(tools []actool.CoreTool, name string) actool.CoreTool {
+		for _, tl := range tools {
+			if tl.Name() == name {
+				return tl
+			}
+		}
+		t.Fatalf("tool %s not found", name)
+		return nil
+	}
+
+	tools4 := tr.ToolsForScope("task", "4")
+	search4 := findTool(tools4, "traffic_search")
+	get4 := findTool(tools4, "traffic_get")
+
+	resText := func(r actool.Result) string {
+		var sb strings.Builder
+		for _, b := range r.Content {
+			sb.WriteString(b.Text)
+		}
+		return sb.String()
+	}
+
+	// Even if the agent explicitly requests task_id="1", task 4 must only see task 4 rows.
+	res, err := search4.Call(context.Background(), json.RawMessage(`{"host":"auth-gateway.example.com","task_id":"1","limit":10}`), nil)
+	if err != nil {
+		t.Fatalf("traffic_search err: %v", err)
+	}
+	gotSearch := resText(res)
+	if !strings.Contains(gotSearch, "ex-task4") || strings.Contains(gotSearch, "ex-task1") || strings.Contains(gotSearch, "ex-legacy") {
+		t.Fatalf("cross-task leak in traffic_search: %s", gotSearch)
+	}
+
+	// traffic_get must reject other task / legacy IDs and allow own ID.
+	resOther, _ := get4.Call(context.Background(), json.RawMessage(`{"id":"ex-task1"}`), nil)
+	if !resOther.IsError || strings.Contains(resText(resOther), "secret-task-1") {
+		t.Fatalf("expected error reading task 1 exchange from task 4, got: %+v", resOther)
+	}
+	resLegacy, _ := get4.Call(context.Background(), json.RawMessage(`{"id":"ex-legacy"}`), nil)
+	if !resLegacy.IsError || strings.Contains(resText(resLegacy), "secret-legacy") {
+		t.Fatalf("expected error reading legacy exchange from task 4, got: %+v", resLegacy)
+	}
+	resOwn, _ := get4.Call(context.Background(), json.RawMessage(`{"id":"ex-task4"}`), nil)
+	if resOwn.IsError || !strings.Contains(resText(resOwn), "secret-task-4") {
+		t.Fatalf("expected task 4 to read own exchange, got: %+v", resOwn)
+	}
 }

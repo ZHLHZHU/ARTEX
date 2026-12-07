@@ -1070,10 +1070,16 @@ func encodeJSON(v any) json.RawMessage {
 // traffic tools, gated by the global capture switch: empty when capture is off, so
 // no agent gets traffic_search/traffic_get regardless of binding.
 func (m *Manager) HostTools() []actool.CoreTool {
+	return m.HostToolsFor("", "")
+}
+
+// HostToolsFor returns host tools with traffic lookup strictly isolated to
+// (scope, ownerID) when both are non-empty.
+func (m *Manager) HostToolsFor(scope, ownerID string) []actool.CoreTool {
 	if m.traffic == nil || !m.TrafficEnabled() {
 		return nil
 	}
-	return m.traffic.Tools()
+	return m.traffic.ToolsForScope(scope, ownerID)
 }
 
 func (m *Manager) Assets() *pgdb.AssetStore  { return m.assets }

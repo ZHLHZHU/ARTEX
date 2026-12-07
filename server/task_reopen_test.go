@@ -390,7 +390,7 @@ func TestAutoAndMainAgentToolResolutionIncludesReopenTools(t *testing.T) {
 	t.Cleanup(func() { agent.ToolResolve = nil })
 
 	// Verify auto gets resume_task, set_task_goals, add_task_intent via ToolResolve.
-	hostTools, _ := s.hostTools()
+	hostTools, _ := s.hostTools(context.Background())
 	autoTools := names(agent.ToolResolve(context.Background(), "auto", append(actool.DefaultTools(), hostTools...)))
 	for _, want := range []string{"resume_task", "set_task_goals", "add_task_intent", "pause_task", "add_task_hint"} {
 		if _, ok := autoTools[want]; !ok {

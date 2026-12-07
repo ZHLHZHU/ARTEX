@@ -38,8 +38,16 @@ func jsonResult(v any) (actool.Result, error) {
 // decides who actually sees any of them.
 //
 //nolint:unused // used as the hostTools provider in wireAgentAugment
-func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
-	tools := append(s.m.HostTools(), s.orchestrationTools()...)
+func (s *Server) hostTools(ctx context.Context) ([]actool.CoreTool, map[string][]string) {
+	var host []actool.CoreTool
+	if ri := agent.RunInfoFrom(ctx); ri.TaskID > 0 {
+		host = s.m.HostToolsFor("task", strconv.FormatInt(ri.TaskID, 10))
+	} else if ri.SessionID != "" {
+		host = s.m.HostToolsFor("session", ri.SessionID)
+	} else {
+		host = s.m.HostTools()
+	}
+	tools := append(host, s.orchestrationTools()...)
 	tools = append(tools, s.findingRetestTools()...)
 	tools = append(tools, s.platformTools()...) // 平台操作工具(建改 skill/工具/MCP，给 Auto 用)
 	custom, err := s.customTools()

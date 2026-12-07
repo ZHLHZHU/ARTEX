@@ -2339,6 +2339,10 @@ func (t *Traffic) legacyBlobRefs(refs map[string]struct{}) error {
 // substring. Default page size is intentionally small (3) to keep tool results
 // lightweight and capped at 10; page is 0-based (page*limit offset).
 func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([]ExchangeMeta, error) {
+	return t.queryScoped("", "", host, contains, bodyContains, page, limit)
+}
+
+func (t *Traffic) queryScoped(scope, ownerID, host, contains, bodyContains string, page, limit int) ([]ExchangeMeta, error) {
 	if limit <= 0 {
 		limit = 3
 	}
@@ -2350,6 +2354,10 @@ func (t *Traffic) query(host, contains, bodyContains string, page, limit int) ([
 	}
 	q := `SELECT id,ts,host,method,url_template,url,status,content_type,resp_len,path FROM exchanges WHERE 1=1`
 	args := []any{}
+	if scope != "" && ownerID != "" {
+		q += ` AND sandbox_scope=? AND sandbox_owner_id=?`
+		args = append(args, scope, ownerID)
+	}
 	if host != "" {
 		hostName, port, err := normalizeSearchHost(host)
 		if err != nil {
@@ -2439,9 +2447,45 @@ func normalizeSearchHost(raw string) (host, port string, err error) {
 	return strings.ToLower(host), port, nil
 }
 
+// exchangeOwnedBy reports whether exchange id belongs to (scope, ownerID).
+func (t *Traffic) exchangeOwnedBy(id, scope, ownerID string) (bool, error) {
+	var gotScope, gotOwner string
+	err := t.db.QueryRow(`SELECT COALESCE(sandbox_scope,''), COALESCE(sandbox_owner_id,'') FROM exchanges WHERE id=?`, id).Scan(&gotScope, &gotOwner)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return gotScope == scope && gotOwner == ownerID, nil
+}
+
+// blobOwnedBy reports whether any exchange owned by (scope, ownerID) references hash.
+func (t *Traffic) blobOwnedBy(hash, scope, ownerID string) (bool, error) {
+	var found int
+	err := t.db.QueryRow(`SELECT 1 FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE (b.req_blob=? OR b.resp_blob=?) AND e.sandbox_scope=? AND e.sandbox_owner_id=? LIMIT 1`,
+		hash, hash, scope, ownerID).Scan(&found)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return found == 1, nil
+}
+
 // Tools exposes traffic lookup to work agents so they query already-captured
 // traffic instead of re-curling the same resource (token + dedup win).
 func (t *Traffic) Tools() []actool.CoreTool {
+	return t.ToolsForScope("", "")
+}
+
+// ToolsForScope returns traffic tools strictly isolated to (scope, ownerID) when both
+// are non-empty, preventing cross-task or legacy traffic leakage.
+func (t *Traffic) ToolsForScope(scope, ownerID string) []actool.CoreTool {
+	scope = strings.TrimSpace(scope)
+	ownerID = strings.TrimSpace(ownerID)
+	scoped := scope != "" && ownerID != ""
 	allow := func(context.Context, json.RawMessage, permission.Context) permission.Decision {
 		return permission.Allowed()
 	}
@@ -2494,11 +2538,20 @@ func (t *Traffic) Tools() []actool.CoreTool {
 				if kw == "" {
 					kw = strings.TrimSpace(a.Contains)
 				}
-				rows, _, err := t.PageDNSQueries(DNSQueryFilter{
+				f := DNSQueryFilter{
 					Action:      a.Action,
 					OwnerTaskID: a.TaskID,
 					Query:       kw,
-				}, a.Page, limit)
+				}
+				if scoped {
+					f.OwnerTaskID = ""
+					f.SandboxScope = scope
+					f.SandboxOwnerID = ownerID
+					if scope == "task" {
+						f.OwnerTaskID = ownerID
+					}
+				}
+				rows, _, err := t.PageDNSQueries(f, a.Page, limit)
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
@@ -2512,12 +2565,21 @@ func (t *Traffic) Tools() []actool.CoreTool {
 				if kw == "" {
 					kw = strings.TrimSpace(a.Contains)
 				}
-				rows, _, err := t.PageNetFlows(NetFlowQuery{
+				q := NetFlowQuery{
 					Protocol:    proto,
 					Action:      a.Action,
 					OwnerTaskID: a.TaskID,
 					Query:       kw,
-				}, a.Page, limit)
+				}
+				if scoped {
+					q.OwnerTaskID = ""
+					q.SandboxScope = scope
+					q.SandboxOwnerID = ownerID
+					if scope == "task" {
+						q.OwnerTaskID = ownerID
+					}
+				}
+				rows, _, err := t.PageNetFlows(q, a.Page, limit)
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
@@ -2530,7 +2592,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 				if strings.TrimSpace(a.Host) == "" {
 					return actool.Errorf("host 为必填参数：请指定裸主机、主机:端口或完整 URL，避免全库扫描。"), nil
 				}
-				rows, err := t.query(a.Host, a.Contains, a.BodyContains, a.Page, a.Limit)
+				rows, err := t.queryScoped(scope, ownerID, a.Host, a.Contains, a.BodyContains, a.Page, a.Limit)
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
@@ -2567,6 +2629,15 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		Run: func(_ context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 			var a struct{ ID string }
 			_ = json.Unmarshal(in, &a)
+			if scoped {
+				ok, err := t.exchangeOwnedBy(a.ID, scope, ownerID)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				if !ok {
+					return actool.Errorf("流量记录不存在或不属于当前任务"), nil
+				}
+			}
 			req, resp, err := t.Get(a.ID)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -2596,6 +2667,15 @@ func (t *Traffic) Tools() []actool.CoreTool {
 				Length int64
 			}
 			_ = json.Unmarshal(in, &a)
+			if scoped {
+				ok, err := t.blobOwnedBy(a.Hash, scope, ownerID)
+				if err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
+				if !ok {
+					return actool.Errorf("大对象不存在或不属于当前任务"), nil
+				}
+			}
 			if a.Length <= 0 || a.Length > maxBlobRead {
 				a.Length = maxBlobRead
 			}
